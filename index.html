@@ -1175,10 +1175,14 @@ btn.addEventListener('click',function(){
       flag phy201-counted-v3; every later load only reads (admin) or does
       nothing (students). Fresh namespace, so the count restarts clean —
       the old badge counter counted every page load, tests included.
-   2) ONLINE NOW (approx.): every open tab heartbeats once per minute
-      into a per-minute bucket key; the pill shows ~max(current minute,
-      previous minute), so someone who just opened or is mid-minute is
-      still included. It is an approximation (one person, two tabs = 2).
+   2) ONLINE NOW (approx.): each DEVICE/browser heartbeats once per
+      minute into a per-minute bucket key — tabs of the same browser
+      share localStorage and elect ONE leader tab per minute (see the
+      phy201-presence-claim logic below), so one person with three tabs
+      open still counts as ONE online, while a second browser/device
+      counts separately. The pill shows ~max(current minute, previous
+      minute), so someone who just opened or is mid-minute is still
+      included.
    Counts live on Abacus (abacus.jasoncameron.dev) with the countapi
    mirror (countapi.mileshilliard.com) as fallback if Abacus fails.
    Counting runs only on the GitHub Pages mirror (*.github.io) — the
@@ -1255,14 +1259,38 @@ try{
       }else showUnique(v);
     });
   }
-  /* --- online now: one heartbeat per open tab per minute bucket --- */
-  /* sessionStorage survives a reload of the same tab, so refreshing
-     inside the same minute does not heartbeat (and count) twice;
-     a genuinely new tab has its own session and counts separately. */
-  var lastBucket=null;
-  try{var sb=sessionStorage.getItem('phy201-online-bucket');
-    if(sb)lastBucket=parseInt(sb,10);}catch(e){}
+  /* --- online now: one heartbeat per DEVICE/browser per minute --- */
+  /* All tabs of one browser share localStorage, so they elect a single
+     leader per minute through the phy201-presence-claim record
+     {b:minute bucket, t:timestamp, id:tab id, sent:bool}: only the tab
+     whose claim is still standing after a short verify delay sends the
+     heartbeat; every other tab skips sending (an admin tab still
+     refreshes the pill by reading). One person with three tabs open
+     therefore counts as ONE online, while a second browser/device has
+     its own localStorage, wins its own claim, and counts separately.
+     Takeover: the claim is per-minute, so if the leader tab closes,
+     another tab claims the next minute; and if the leader died BEFORE
+     sending, its unsent claim expires after a few seconds and another
+     tab reclaims the same minute — either way the device is never
+     counted twice for one minute and never drops out while any of
+     its tabs stays open. */
+  var tabId=Math.random().toString(36).slice(2)+Date.now().toString(36);
+  var claimPending=false;
+  var fallbackBucket=null; /* only used when localStorage is unavailable */
   function bucket(){return Math.floor(Date.now()/60000);}
+  function readClaim(){
+    try{
+      var raw=localStorage.getItem('phy201-presence-claim');
+      if(!raw)return null;
+      var c=JSON.parse(raw);
+      if(c&&typeof c.b==='number')return c;
+    }catch(e){}
+    return null;
+  }
+  function writeClaim(c){
+    try{localStorage.setItem('phy201-presence-claim',JSON.stringify(c));return true;}
+    catch(e){return false;}
+  }
   function refreshOnline(b,curr){
     var jobs=[counter('get','online-'+(b-1))];
     if(curr==null)jobs.push(counter('get','online-'+b));
@@ -1272,14 +1300,61 @@ try{
       showOnline(Math.max(cur||0,prev||0));
     });
   }
-  function heartbeat(){
-    var b=bucket();
-    if(b===lastBucket){if(admin)refreshOnline(b,null);return;}
-    lastBucket=b;
-    try{sessionStorage.setItem('phy201-online-bucket',String(b));}catch(e){}
+  function sendHeartbeat(b){
     counter('hit','online-'+b).then(function(v){
       if(admin)refreshOnline(b,v);
     });
+  }
+  /* A non-leader admin tab re-reads the pill shortly after the leader's
+     heartbeat lands, instead of showing a stale ~0 until the next
+     20-second cycle. */
+  function refreshSoon(){
+    if(admin)setTimeout(function(){refreshOnline(bucket(),null);},1500);
+  }
+  function heartbeat(){
+    var b=bucket();
+    if(!storageOk){
+      /* No shared storage to elect a leader with: fall back to one
+         heartbeat per tab per minute rather than not counting at all. */
+      if(b===fallbackBucket){if(admin)refreshOnline(b,null);return;}
+      fallbackBucket=b;
+      sendHeartbeat(b);
+      return;
+    }
+    var claim=readClaim();
+    if(claim&&claim.b>b){if(admin)refreshOnline(b,null);refreshSoon();return;}
+    if(claim&&claim.b===b){
+      if(claim.sent){if(admin)refreshOnline(b,null);refreshSoon();return;}
+      if(claim.id===tabId)return; /* our own claim is still verifying */
+      if(Date.now()-(claim.t||0)<5000){
+        /* Another tab is this minute's leader and is about to send;
+           just re-read the pill shortly after its heartbeat lands. */
+        refreshSoon();
+        return;
+      }
+      /* Stale unsent claim: the leader died before sending, so this
+         tab reclaims the minute below. */
+    }
+    if(claimPending)return;
+    claimPending=true;
+    if(!writeClaim({b:b,t:Date.now(),id:tabId,sent:false})){
+      claimPending=false;
+      sendHeartbeat(b);
+      return;
+    }
+    /* Verify delay: if several tabs claimed in the same instant, the
+       last write wins and the losers see a foreign claim here and skip,
+       so exactly one heartbeat is sent for this browser this minute. */
+    setTimeout(function(){
+      claimPending=false;
+      var cur=readClaim();
+      if(!cur||cur.id!==tabId||cur.b!==b){
+        refreshSoon();
+        return;
+      }
+      cur.sent=true;cur.t=Date.now();writeClaim(cur);
+      sendHeartbeat(b);
+    },300);
   }
   heartbeat();
   setInterval(heartbeat,20000);
